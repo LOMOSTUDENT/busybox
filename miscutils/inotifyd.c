@@ -98,6 +98,8 @@ int inotifyd_main(int argc, char **argv)
 	int n;
 	unsigned mask;
 	struct pollfd pfd;
+	unsigned watch_capacity;
+	unsigned watch_count = 0;
 	char **watches; // names of files being watched
 	const char *args[5];
 
@@ -106,13 +108,11 @@ int inotifyd_main(int argc, char **argv)
 		bb_show_usage();
 
 	argv++;
-	// inotify_add_watch will number watched files
-	// starting from 1, thus watches[0] is unimportant,
-	// and 1st file name is watches[1].
-	watches = argv;
+	// Dynamically map watch descriptors to paths.
+	watch_capacity = argc;
+	watches = xzalloc(watch_capacity * sizeof(*watches));
 	args[0] = *argv;
 	args[4] = NULL;
-	argc -= 2; // number of files we watch
 
 	// open inotify
 	pfd.fd = inotify_init();
@@ -141,6 +141,23 @@ int inotifyd_main(int argc, char **argv)
 		n = inotify_add_watch(pfd.fd, path, mask);
 		if (n < 0)
 			bb_perror_msg_and_die("add watch (%s) failed", path);
+
+        if ((unsigned)n >= watch_capacity) {
+            unsigned new_capacity = (unsigned)n + 1;
+            watches = xrealloc(watches,
+                new_capacity * sizeof(*watches));
+            memset(watches + watch_capacity, 0,
+                (new_capacity - watch_capacity)
+                * sizeof(*watches));
+            watch_capacity = new_capacity;
+        }
+
+        if (!watches[n])
+            watch_count++;
+        else
+            free(watches[n]);
+
+        watches[n] = xstrdup(path);
 		//bb_error_msg("added %d [%s]:%4X", n, path, mask);
 	}
 
@@ -183,8 +200,14 @@ int inotifyd_main(int argc, char **argv)
 			// cache relevant events mask
 			unsigned m = ie->mask & ((1 << MASK_BITS) - 1);
 			if (m) {
-				char events[MASK_BITS + 1];
-				char *s = events;
+                char events[MASK_BITS + 1];
+                char *s = events;
+                char empty_path[] = "";
+                char *watch_path = empty_path;
+                if (ie->wd > 0
+                 && (unsigned)ie->wd < watch_capacity
+                 && watches[ie->wd])
+                    watch_path = watches[ie->wd];
 				for (i = 0; i < MASK_BITS; ++i, m >>= 1) {
 					if ((m & 1) && (mask_names[i] != '\0'))
 						*s++ = mask_names[i];
@@ -193,23 +216,27 @@ int inotifyd_main(int argc, char **argv)
 				if (LONE_CHAR(args[0], '-')) {
 					/* "inotifyd - FILE": built-in echo */
 					printf(ie->len ? "%s\t%s\t%s\n" : "%s\t%s\n", events,
-							watches[ie->wd],
+							watch_path,
 							ie->name);
 					fflush(stdout);
 				} else {
 //					bb_error_msg("exec %s %08X\t%s\t%s\t%s", args[0],
-//						ie->mask, events, watches[ie->wd], ie->len ? ie->name : "");
+//						ie->mask, events, watch_path, ie->len ? ie->name : "");
 					args[1] = events;
-					args[2] = watches[ie->wd];
+					args[2] = watch_path;
 					args[3] = ie->len ? ie->name : NULL;
 					spawn_and_wait((char **)args);
 				}
 				// we are done if all files got final x event
-				if (ie->mask & 0x8000) {
-					if (--argc <= 0)
-						goto done;
-					inotify_rm_watch(pfd.fd, ie->wd);
-				}
+				if ((ie->mask & 0x8000)
+                 && ie->wd > 0
+                 && (unsigned)ie->wd < watch_capacity
+                 && watches[ie->wd]) {
+                    free(watches[ie->wd]);
+                    watches[ie->wd] = NULL;
+                    if (--watch_count == 0)
+                        goto done;
+                }
 			}
 			// next event
 			i = sizeof(struct inotify_event) + ie->len;
@@ -220,5 +247,8 @@ int inotifyd_main(int argc, char **argv)
 			free(buf);
 	} // while (1)
  done:
-	return bb_got_signal;
+	while (watch_capacity)
+        free(watches[--watch_capacity]);
+    free(watches);
+    return bb_got_signal;
 }
