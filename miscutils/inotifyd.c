@@ -38,10 +38,11 @@
 //kbuild:lib-$(CONFIG_INOTIFYD) += inotifyd.o
 
 //usage:#define inotifyd_trivial_usage
-//usage:	"[-r] PROG FILE1[:MASK]..."
+//usage:	"[-r] [-l LOGFILE] PROG FILE1[:MASK]..."
 //usage:#define inotifyd_full_usage "\n\n"
 //usage:       "Run PROG on filesystem changes."
 //usage:     "\n-r Watch directories recursively"
+//usage:     "\n-l FILE Append events to log file"
 //usage:     "\nWhen a filesystem event matching MASK occurs on FILEn,"
 //usage:     "\nPROG ACTUAL_EVENTS FILEn [SUBFILE] is run."
 //usage:     "\nIf PROG is -, events are sent to stdout."
@@ -118,7 +119,7 @@ static int add_watch(struct watch_map *map,
     unsigned kernel_mask = mask;
 
     if (is_recursive)
-        kernel_mask |= IN_CREATE | IN_ONLYDIR;
+        kernel_mask |= IN_CREATE | IN_DELETE_SELF | IN_ONLYDIR;
 
     wd = inotify_add_watch(map->fd, path, kernel_mask);
     if (wd < 0)
@@ -173,6 +174,46 @@ static int add_tree(struct watch_map *map,
             NULL, watch_directory, &data);
 }
 
+
+#include <time.h>
+
+static void write_event_log(FILE *fp,
+        const struct stat *log_stat,
+        const char *events, const char *path,
+        const char *name)
+{
+    time_t now;
+    struct tm tm;
+    struct stat st;
+    char timestamp[32];
+    char *fullpath;
+
+    fullpath = name
+        ? concat_path_file(path, name)
+        : xstrdup(*path ? path : "-");
+
+    /* Avoid logging changes caused by the log itself. */
+    if (stat(fullpath, &st) == 0
+     && st.st_dev == log_stat->st_dev
+     && st.st_ino == log_stat->st_ino) {
+        free(fullpath);
+        return;
+    }
+
+    now = time(NULL);
+    if (!localtime_r(&now, &tm)
+     || !strftime(timestamp, sizeof(timestamp),
+            "%Y-%m-%d %H:%M:%S", &tm))
+        bb_error_msg_and_die("cannot format time");
+
+    if (fprintf(fp, "%s\t%s\t%s\n",
+            timestamp, events, fullpath) < 0
+     || fflush(fp) == EOF)
+        bb_perror_msg_and_die("write log");
+
+    free(fullpath);
+}
+
 int inotifyd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int inotifyd_main(int argc, char **argv)
 {
@@ -180,13 +221,26 @@ int inotifyd_main(int argc, char **argv)
 	unsigned mask;
 	struct pollfd pfd;
 	struct watch_map map = {0};
-	int recursive = 0; // names of files being watched
+	int recursive = 0;
+    const char *log_path = NULL;
+    FILE *log_file = NULL;
+    struct stat log_stat; // names of files being watched
 	const char *args[5];
 
-	if (argc > 1 && strcmp(argv[1], "-r") == 0) {
-        recursive = 1;
-        argv++;
-        argc--;
+	while (argc > 1) {
+        if (strcmp(argv[1], "-r") == 0) {
+            recursive = 1;
+            argv++;
+            argc--;
+        } else if (strcmp(argv[1], "-l") == 0) {
+            if (argc < 3)
+                bb_show_usage();
+            log_path = argv[2];
+            argv += 2;
+            argc -= 2;
+        } else {
+            break;
+        }
     }
 
     // sanity check: agent and at least one watch must be given
@@ -205,6 +259,14 @@ int inotifyd_main(int argc, char **argv)
 		bb_simple_perror_msg_and_die("no kernel support");
 
 	map.fd = pfd.fd;
+
+    if (log_path) {
+        log_file = xfopen(log_path, "a");
+        if (fstat(fileno(log_file), &log_stat) < 0)
+            bb_perror_msg_and_die("log file");
+        if (!S_ISREG(log_stat.st_mode))
+            bb_error_msg_and_die("log must be a regular file");
+    }
 
 	// setup watches
 	while (*++argv) {
@@ -290,7 +352,7 @@ int inotifyd_main(int argc, char **argv)
                     free(child);
                 }
 
-                m &= requested | IN_UNMOUNT
+                m &= requested | IN_DELETE_SELF | IN_UNMOUNT
                     | IN_Q_OVERFLOW | IN_IGNORED;
             }
 
@@ -308,7 +370,12 @@ int inotifyd_main(int argc, char **argv)
 						*s++ = mask_names[i];
 				}
 				*s = '\0';
-				if (LONE_CHAR(args[0], '-')) {
+				if (log_file)
+                    write_event_log(log_file, &log_stat,
+                        events, watch_path,
+                        ie->len ? ie->name : NULL);
+
+                if (LONE_CHAR(args[0], '-')) {
 					/* "inotifyd - FILE": built-in echo */
 					printf(ie->len ? "%s\t%s\t%s\n" : "%s\t%s\n", events,
 							watch_path,
@@ -323,7 +390,7 @@ int inotifyd_main(int argc, char **argv)
 					spawn_and_wait((char **)args);
 				}
 				// we are done if all files got final x event
-				if ((ie->mask & 0x8000)
+				if ((ie->mask & IN_IGNORED)
                  && ie->wd > 0
                  && (unsigned)ie->wd < map.capacity
                  && map.entries[ie->wd].path) {
@@ -345,5 +412,7 @@ int inotifyd_main(int argc, char **argv)
 	while (map.capacity)
         free(map.entries[--map.capacity].path);
     free(map.entries);
+    if (log_file)
+        fclose(log_file);
     return bb_got_signal;
 }
