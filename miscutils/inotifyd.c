@@ -38,9 +38,11 @@
 //kbuild:lib-$(CONFIG_INOTIFYD) += inotifyd.o
 
 //usage:#define inotifyd_trivial_usage
-//usage:	"PROG FILE1[:MASK]..."
+//usage:	"[-r] [-l LOGFILE] PROG FILE1[:MASK]..."
 //usage:#define inotifyd_full_usage "\n\n"
 //usage:       "Run PROG on filesystem changes."
+//usage:     "\n-r Watch directories recursively"
+//usage:     "\n-l FILE Append events to log file"
 //usage:     "\nWhen a filesystem event matching MASK occurs on FILEn,"
 //usage:     "\nPROG ACTUAL_EVENTS FILEn [SUBFILE] is run."
 //usage:     "\nIf PROG is -, events are sent to stdout."
@@ -92,32 +94,179 @@ enum {
 	MASK_BITS = sizeof(mask_names) - 1
 };
 
+
+struct watch_entry {
+    char *path;
+    unsigned mask;
+};
+
+struct watch_map {
+    int fd;
+    unsigned capacity;
+    unsigned count;
+    struct watch_entry *entries;
+};
+
+struct tree_data {
+    struct watch_map *map;
+    unsigned mask;
+};
+
+static int add_watch(struct watch_map *map,
+        const char *path, unsigned mask, int is_recursive)
+{
+    int wd;
+    unsigned kernel_mask = mask;
+
+    if (is_recursive)
+        kernel_mask |= IN_CREATE | IN_DELETE_SELF | IN_ONLYDIR;
+
+    wd = inotify_add_watch(map->fd, path, kernel_mask);
+    if (wd < 0)
+        return -1;
+
+    if ((unsigned)wd >= map->capacity) {
+        unsigned capacity = map->capacity * 2;
+        if (capacity <= (unsigned)wd)
+            capacity = (unsigned)wd + 1;
+
+        map->entries = xrealloc(map->entries,
+                capacity * sizeof(*map->entries));
+
+        memset(map->entries + map->capacity, 0,
+                (capacity - map->capacity)
+                * sizeof(*map->entries));
+
+        map->capacity = capacity;
+    }
+
+    if (!map->entries[wd].path)
+        map->count++;
+    else
+        free(map->entries[wd].path);
+
+    map->entries[wd].path = xstrdup(path);
+    map->entries[wd].mask = mask;
+
+    return wd;
+}
+
+static int FAST_FUNC watch_directory(
+        struct recursive_state *state,
+        const char *path,
+        struct stat *statbuf UNUSED_PARAM)
+{
+    struct tree_data *data = state->userData;
+
+    return add_watch(data->map, path, data->mask, 1) >= 0;
+}
+
+static int add_tree(struct watch_map *map,
+        const char *path, unsigned mask, unsigned flags)
+{
+    struct tree_data data;
+
+    data.map = map;
+    data.mask = mask;
+
+    return recursive_action(path,
+            ACTION_RECURSE | flags,
+            NULL, watch_directory, &data);
+}
+
+
+#include <time.h>
+
+static void write_event_log(FILE *fp,
+        const struct stat *log_stat,
+        const char *events, const char *path,
+        const char *name)
+{
+    time_t now;
+    struct tm tm;
+    struct stat st;
+    char timestamp[32];
+    char *fullpath;
+
+    fullpath = name
+        ? concat_path_file(path, name)
+        : xstrdup(*path ? path : "-");
+
+    /* Avoid logging changes caused by the log itself. */
+    if (stat(fullpath, &st) == 0
+     && st.st_dev == log_stat->st_dev
+     && st.st_ino == log_stat->st_ino) {
+        free(fullpath);
+        return;
+    }
+
+    now = time(NULL);
+    if (!localtime_r(&now, &tm)
+     || !strftime(timestamp, sizeof(timestamp),
+            "%Y-%m-%d %H:%M:%S", &tm))
+        bb_error_msg_and_die("cannot format time");
+
+    if (fprintf(fp, "%s\t%s\t%s\n",
+            timestamp, events, fullpath) < 0
+     || fflush(fp) == EOF)
+        bb_perror_msg_and_die("write log");
+
+    free(fullpath);
+}
+
 int inotifyd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int inotifyd_main(int argc, char **argv)
 {
 	int n;
 	unsigned mask;
 	struct pollfd pfd;
-	char **watches; // names of files being watched
+	struct watch_map map = {0};
+	int recursive = 0;
+    const char *log_path = NULL;
+    FILE *log_file = NULL;
+    struct stat log_stat; // names of files being watched
 	const char *args[5];
 
-	// sanity check: agent and at least one watch must be given
+	while (argc > 1) {
+        if (strcmp(argv[1], "-r") == 0) {
+            recursive = 1;
+            argv++;
+            argc--;
+        } else if (strcmp(argv[1], "-l") == 0) {
+            if (argc < 3)
+                bb_show_usage();
+            log_path = argv[2];
+            argv += 2;
+            argc -= 2;
+        } else {
+            break;
+        }
+    }
+
+    // sanity check: agent and at least one watch must be given
 	if (!argv[1] || !argv[2])
 		bb_show_usage();
 
 	argv++;
-	// inotify_add_watch will number watched files
-	// starting from 1, thus watches[0] is unimportant,
-	// and 1st file name is watches[1].
-	watches = argv;
+	// Dynamically map watch descriptors to paths.
+	/* Watch table grows as directories are registered. */
 	args[0] = *argv;
 	args[4] = NULL;
-	argc -= 2; // number of files we watch
 
 	// open inotify
 	pfd.fd = inotify_init();
 	if (pfd.fd < 0)
 		bb_simple_perror_msg_and_die("no kernel support");
+
+	map.fd = pfd.fd;
+
+    if (log_path) {
+        log_file = xfopen(log_path, "a");
+        if (fstat(fileno(log_file), &log_stat) < 0)
+            bb_perror_msg_and_die("log file");
+        if (!S_ISREG(log_stat.st_mode))
+            bb_error_msg_and_die("log must be a regular file");
+    }
 
 	// setup watches
 	while (*++argv) {
@@ -137,11 +286,18 @@ int inotifyd_main(int argc, char **argv)
 					mask |= (1 << (found - mask_names));
 			}
 		}
-		// add watch
-		n = inotify_add_watch(pfd.fd, path, mask);
-		if (n < 0)
-			bb_perror_msg_and_die("add watch (%s) failed", path);
-		//bb_error_msg("added %d [%s]:%4X", n, path, mask);
+		// Register the initial watch.
+        if (recursive) {
+            struct stat st;
+            if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (!add_tree(&map, path, mask, ACTION_FOLLOWLINKS_L0))
+                    bb_error_msg_and_die("recursive watch failed: %s", path);
+                continue;
+            }
+        }
+
+        if (add_watch(&map, path, mask, 0) < 0)
+            bb_perror_msg_and_die("add watch (%s) failed", path);
 	}
 
 	// setup signals
@@ -182,34 +338,67 @@ int inotifyd_main(int argc, char **argv)
 			int i;
 			// cache relevant events mask
 			unsigned m = ie->mask & ((1 << MASK_BITS) - 1);
-			if (m) {
-				char events[MASK_BITS + 1];
-				char *s = events;
+			if (recursive && ie->wd > 0
+             && (unsigned)ie->wd < map.capacity
+             && map.entries[ie->wd].path) {
+                unsigned requested = map.entries[ie->wd].mask;
+
+                if (ie->len
+                 && (ie->mask & (IN_CREATE | IN_ISDIR))
+                    == (IN_CREATE | IN_ISDIR)) {
+                    char *child = concat_path_file(
+                        map.entries[ie->wd].path, ie->name);
+                    add_tree(&map, child, requested, 0);
+                    free(child);
+                }
+
+                m &= requested | IN_DELETE_SELF | IN_UNMOUNT
+                    | IN_Q_OVERFLOW | IN_IGNORED;
+            }
+
+            if (m) {
+                char events[MASK_BITS + 1];
+                char *s = events;
+                char empty_path[] = "";
+                char *watch_path = empty_path;
+                if (ie->wd > 0
+                 && (unsigned)ie->wd < map.capacity
+                 && map.entries[ie->wd].path)
+                    watch_path = map.entries[ie->wd].path;
 				for (i = 0; i < MASK_BITS; ++i, m >>= 1) {
 					if ((m & 1) && (mask_names[i] != '\0'))
 						*s++ = mask_names[i];
 				}
 				*s = '\0';
-				if (LONE_CHAR(args[0], '-')) {
+				if (log_file)
+                    write_event_log(log_file, &log_stat,
+                        events, watch_path,
+                        ie->len ? ie->name : NULL);
+
+                if (LONE_CHAR(args[0], '-')) {
 					/* "inotifyd - FILE": built-in echo */
 					printf(ie->len ? "%s\t%s\t%s\n" : "%s\t%s\n", events,
-							watches[ie->wd],
+							watch_path,
 							ie->name);
 					fflush(stdout);
 				} else {
 //					bb_error_msg("exec %s %08X\t%s\t%s\t%s", args[0],
-//						ie->mask, events, watches[ie->wd], ie->len ? ie->name : "");
+//						ie->mask, events, watch_path, ie->len ? ie->name : "");
 					args[1] = events;
-					args[2] = watches[ie->wd];
+					args[2] = watch_path;
 					args[3] = ie->len ? ie->name : NULL;
 					spawn_and_wait((char **)args);
 				}
 				// we are done if all files got final x event
-				if (ie->mask & 0x8000) {
-					if (--argc <= 0)
-						goto done;
-					inotify_rm_watch(pfd.fd, ie->wd);
-				}
+				if ((ie->mask & IN_IGNORED)
+                 && ie->wd > 0
+                 && (unsigned)ie->wd < map.capacity
+                 && map.entries[ie->wd].path) {
+                    free(map.entries[ie->wd].path);
+                    map.entries[ie->wd].path = NULL;
+                    if (--map.count == 0)
+                        goto done;
+                }
 			}
 			// next event
 			i = sizeof(struct inotify_event) + ie->len;
@@ -220,5 +409,10 @@ int inotifyd_main(int argc, char **argv)
 			free(buf);
 	} // while (1)
  done:
-	return bb_got_signal;
+	while (map.capacity)
+        free(map.entries[--map.capacity].path);
+    free(map.entries);
+    if (log_file)
+        fclose(log_file);
+    return bb_got_signal;
 }
